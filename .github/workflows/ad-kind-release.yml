@@ -22,12 +22,26 @@ permissions:
 
 env:
   KIND_GITOPS_REPOSITORY: lackito/otel-demo-gitops-kind
+  IMAGE_REPOSITORY: ghcr.io/${{ github.repository_owner }}/otel-demo-kind-ad
   VALUES_FILE: applications/otel-demo/values.yaml
 
 jobs:
-  release:
+  build:
     if: github.ref == 'refs/heads/kind'
-    runs-on: ubuntu-24.04-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    outputs:
+      amd64: ${{ steps.verify.outputs.amd64 }}
+      arm64: ${{ steps.verify.outputs.arm64 }}
+    env:
+      ARCH: ${{ matrix.arch }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
@@ -39,12 +53,6 @@ jobs:
           python -m pip install --only-binary=:all: grpcio==1.78.0 grpcio-tools==1.78.0 ruamel.yaml==0.18.16
       - name: Test promotion behavior
         run: python -m unittest discover -s tests -v
-      - name: Resolve image reference
-        id: image
-        run: |
-          repository="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/otel-demo-kind-ad"
-          echo "repository=$repository" >> "$GITHUB_OUTPUT"
-          echo "uri=$repository:$GITHUB_SHA" >> "$GITHUB_OUTPUT"
       - name: Verify kind GitOps write access
         env:
           GH_TOKEN: ${{ secrets.KIND_GITOPS_REPOSITORY_TOKEN }}
@@ -56,32 +64,99 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build and test native ARM64 image
-        env:
-          IMAGE_URI: ${{ steps.image.outputs.uri }}
+      - name: Build, smoke test and publish native image or reuse existing release
+        shell: bash
         run: |
-          docker build --platform linux/arm64 -f apps/ad/Dockerfile \
-            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
-            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
-            -t "$IMAGE_URI" .
-          python scripts/smoke.py ad "$IMAGE_URI"
-      - name: Publish image
-        env:
-          IMAGE_URI: ${{ steps.image.outputs.uri }}
-        run: docker push "$IMAGE_URI"
+          release="$IMAGE_REPOSITORY:$GITHUB_SHA"
+          manifest="$RUNNER_TEMP/manifest.json"
+          # Rebuilds can change digests. Retest the original child on a rerun.
+          if ! docker buildx imagetools inspect --format '{{json .Manifest}}' "$release" > "$manifest" 2>"$RUNNER_TEMP/inspect.err"; then
+            grep -Fxq "ERROR: $release: not found" "$RUNNER_TEMP/inspect.err" || {
+              cat "$RUNNER_TEMP/inspect.err" >&2
+              exit 1
+            }
+            image="$release-$ARCH-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            docker build --platform "linux/$ARCH" -f apps/ad/Dockerfile \
+              --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+              --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+              -t "$image" .
+            python scripts/smoke.py ad "$image"
+            docker push "$image"
+            docker buildx imagetools inspect --format '{{json .Manifest}}' "$image" > "$manifest"
+          fi
       - name: Pull anonymously and verify published image
-        env:
-          IMAGE_URI: ${{ steps.image.outputs.uri }}
+        id: verify
         run: |
+          # BuildKit can wrap a single image in an index with attestations.
+          digest="$(jq -er --arg arch "$ARCH" '
+            if .manifests then
+              .manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch)
+            else . end | .digest
+          ' "$RUNNER_TEMP/manifest.json")"
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]] || exit 1
+          image="$IMAGE_REPOSITORY@$digest"
           anonymous_config="$(mktemp -d)"
           trap 'rm -rf "$anonymous_config"' EXIT
-          # Empty Docker credentials ensure kind can pull without imagePullSecrets.
-          docker --config "$anonymous_config" pull "$IMAGE_URI" || {
+          docker --config "$anonymous_config" pull --platform "linux/$ARCH" "$image" || {
             echo "Make the GHCR package public, then rerun this kind-branch workflow." >&2
             exit 1
           }
-          python scripts/smoke.py ad "$IMAGE_URI"
-          docker image inspect "$IMAGE_URI" --format '{{json .RepoDigests}}' >> "$GITHUB_STEP_SUMMARY"
+          test "$(docker image inspect "$image" --format '{{.Os}}/{{.Architecture}}')" = "linux/$ARCH"
+          test "$(docker image inspect "$image" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "$GITHUB_SHA"
+          python scripts/smoke.py ad "$image"
+          echo "$ARCH=$digest" >> "$GITHUB_OUTPUT"
+          echo "linux/$ARCH: $image" >> "$GITHUB_STEP_SUMMARY"
+
+  promote:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      AMD64: ${{ needs.build.outputs.amd64 }}
+      ARM64: ${{ needs.build.outputs.arm64 }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install promotion dependency
+        run: |
+          python -m pip install --only-binary=:all: ruamel.yaml==0.18.16
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish index only for a new commit
+        run: |
+          RELEASE="$IMAGE_REPOSITORY:$GITHUB_SHA"
+          echo "RELEASE=$RELEASE" >> "$GITHUB_ENV"
+          [[ "$AMD64" =~ ^sha256:[a-f0-9]{64}$ && "$ARM64" =~ ^sha256:[a-f0-9]{64}$ ]] || exit 1
+          # Only an explicit missing tag permits creation. Auth and network errors must fail closed.
+          if docker buildx imagetools inspect "$RELEASE" 2>"$RUNNER_TEMP/inspect.err"; then
+            echo "Verifying existing release $RELEASE"
+          else
+            grep -Fxq "ERROR: $RELEASE: not found" "$RUNNER_TEMP/inspect.err" || {
+              cat "$RUNNER_TEMP/inspect.err" >&2
+              exit 1
+            }
+            docker buildx imagetools create --tag "$RELEASE" \
+              "$IMAGE_REPOSITORY@$AMD64" "$IMAGE_REPOSITORY@$ARM64"
+          fi
+      - name: Verify anonymous index and both tested digests
+        shell: bash
+        run: |
+          anonymous_config="$(mktemp -d)"
+          trap 'rm -rf "$anonymous_config"' EXIT
+          docker --config "$anonymous_config" manifest inspect "$RELEASE" |
+            jq -e --arg amd "$AMD64" --arg arm "$ARM64" '
+              [.manifests[] | [.platform.os, .platform.architecture, .digest]] | sort ==
+              [["linux", "amd64", $amd], ["linux", "arm64", $arm]]
+            '
+          docker --config "$anonymous_config" pull --platform linux/amd64 "$IMAGE_REPOSITORY@$AMD64"
+          docker --config "$anonymous_config" pull --platform linux/arm64 "$IMAGE_REPOSITORY@$ARM64"
+          docker buildx imagetools inspect "$RELEASE" >> "$GITHUB_STEP_SUMMARY"
       - name: Check out kind GitOps
         uses: actions/checkout@v6
         with:
@@ -90,8 +165,6 @@ jobs:
           token: ${{ secrets.KIND_GITOPS_REPOSITORY_TOKEN }}
           path: kind-gitops
       - name: Promote verified image with concurrent-update retries
-        env:
-          IMAGE_REPOSITORY: ${{ steps.image.outputs.repository }}
         run: |
           python scripts/promote.py --checkout kind-gitops --file "$VALUES_FILE" \
             --component ad --target kind \
